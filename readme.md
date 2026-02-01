@@ -184,7 +184,56 @@ python -m src.cli.run_anomaly
 
 ---
 
+## Notebooks (Exploration & Experimental Analysis)
+
+The `notebooks/` directory contains exploratory and experimental work used to:
+- understand the dataset,
+- test assumptions,
+- compare causal discovery algorithms,
+- validate modeling choices before building the final pipeline.
+
+These notebooks are **not required** to run the main pipeline, but they document the scientific reasoning behind the project.
+
+### Notebook overview
+
+- `00_setup.ipynb`  
+  Environment checks and library imports.
+
+- `01_eda_and_cleaning.ipynb`  
+  Exploratory data analysis, missing values, trends, and basic statistics.
+
+- `02_preprocessing_and_assumptions.ipynb`  
+  Stationarity checks, normalization, lag assumptions.
+
+- `03_pcmci_causal_discovery.ipynb`  
+  Core PCMCI causal discovery experiments and visualization.
+
+- `04_interpretation_and_xai.ipynb`  
+  Interpretation of causal links and health-related insights.
+
+- `05_forecasting_baseline.ipynb`  
+  Baseline autoregressive forecasting models.
+
+- `06_alternative_causal_discovery_algorithms.ipynb`  
+  Experiments with Granger causality and LiNGAM (comparison with PCMCI).
+
+- `07_causal_forecasting.ipynb`  
+  Forecasting using causal parents identified by PCMCI.
+
+- `08_anomaly_detection_pcmci.ipynb`  
+  Anomaly detection based on deviations of causal mechanisms.
+
+---
+
 ## Reproducibility
+
+### Environments
+
+This project uses a single Conda environment for the production pipeline (`src/`):
+
+- `environment.yml`: main environment used to run preprocessing, causal discovery, forecasting and anomaly detection.
+
+The notebooks were developed using similar dependencies; no additional environment is required to run them.
 
 Create the environment:
 ```bash
