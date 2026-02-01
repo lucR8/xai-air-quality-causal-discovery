@@ -1,0 +1,33 @@
+name: xai-air-quality
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+
+  # Core scientific stack
+  - numpy=1.23.5
+  - pandas=1.5.3
+  - scipy=1.10.1
+
+  # Visualization / notebooks
+  - matplotlib=3.7.1
+  - seaborn=0.12.2
+  - ipython=8.20.0
+  - jupyterlab=4.0.5
+  - tqdm=4.65.0
+
+  # Machine learning / stats
+  - scikit-learn=1.2.2
+  - statsmodels=0.14.6
+
+  # Graph utils
+  - networkx=2.8.4
+
+  # pip-only packages
+  - pip:
+      - matplotlib-inline==0.1.6
+      - tigramite==5.2.0.0
+      - cdt==0.6.0
+      - sktime==0.16.1
