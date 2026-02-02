@@ -1,39 +1,57 @@
+# src/config.py
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Union
+from typing import Any
 
 @dataclass(frozen=True)
 class ProjectConfig:
-    # Data
-    target: str = "respiratory_admissions"
-    date_col: str = "date"
-
-    # PCMCI
+    # Causal discovery defaults
     tau_min: int = 1
-    
-    # tau_max defaults
-    tau_max: Union[int, str, None] = "auto"   # "auto" | int | None
-    tau_max_fallback: int = 7       # used if auto fails
-    tau_max_cap: int = 10           # max allowed tau in auto estimation
-    
-    pc_alpha: float = 0.05
-    alpha_level_graph: float = 0.05  # for visualization threshold
-    fdr_method: str = "fdr_bh"
+    pc_alpha: float = 0.05  # single alpha for CLI simplicity
 
-    # Forecasting (walk-forward)
-    ar_lags: tuple[int, ...] = (1, 2, 3)
-    train_ratio: float = 0.8
-    refit_each_step: bool = True
+    # Forecasting defaults
+    test_frac: float = 0.3
+    target: str = "respiratory_admissions"
 
-    # Anomaly detection
-    normal_ratio: float = 0.70              # first part is "normal"
-    baseline_window_ratio: float = 0.80     # window size inside the normal part
-    anomaly_quantile: float = 0.99          # threshold on anomaly score
-    rolling_window: int = 200               # rolling coeff estimation window
-
-    # Plotting
-    dpi: int = 150
+    # IO defaults
+    date_col: str = "date"  # dropped if present
 
 
 CFG = ProjectConfig()
+
+DATASETS: dict[str, dict[str, Any]] = {
+    "air-quality": {
+        "raw": "data/raw/air_quality_health_dataset.csv",
+        "date_col": "date",
+        "target": "respiratory_admissions",
+        "drop_cols": [],
+        "categorical_cols": [],
+    },
+    "greek-finance": {
+        "raw": "data/raw/greek-finance/financial_sector_s12_quarterly_wide_with_growth_en.csv",
+        "date_col": "date",
+        "target": "B.1g_yoy",
+        "drop_cols": ["year", "quarter", "period"],
+        "categorical_cols": ["crisis_label"],
+    },
+}
+
+FEATURE_SETS: dict[str, dict[str, list[str]]] = {
+    "air-quality": {
+        "CO": [
+            "CO",
+            "AQI", "PM2.5", "PM10", "NO2", "O3",
+            "temperature", "humidity", "wind_speed", "precipitation",
+            "vehicle_count", "industrial_activity", "construction_activity", "mobility_index",
+        ],
+        "respiratory_admissions": [
+            "respiratory_admissions",
+            "AQI", "PM2.5", "PM10", "NO2", "SO2", "O3", "CO",
+            "temperature", "humidity", "wind_speed", "precipitation",
+            "mobility_index", "public_transport_usage", "mask_usage_rate", "lockdown_status",
+            # optionnel :
+            "hospital_visits", "emergency_visits",
+        ],
+    }
+}

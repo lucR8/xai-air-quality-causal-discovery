@@ -1,105 +1,178 @@
+# src/cli/run_anomaly.py
 from __future__ import annotations
 
 import argparse
 import json
 
-import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 
-from src.config import CFG
-from src.io import load_processed_or_synthetic, ensure_numeric_timeseries
-from src.paths import CAUSAL_ARTIFACTS_DIR, FIGURES_DIR
-from src.forecasting import make_lagged_dataset
 from src.anomaly import compute_anomaly_scores, explain_top_anomalies
+from src.config import CFG, DATASETS
+from src.forecasting import make_lagged_dataset, select_features_from_pcmci_parents
+from src.io import ensure_numeric_timeseries
+from src.metrics import compute_nmae_nstd
+from src.paths import artifacts_dir, figures_dir, processed_dir, ensure_dirs
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Run causal anomaly detection (rolling coefficients + residual).")
-    parser.add_argument("--target", type=str, default=CFG.target)
-    parser.add_argument("--normal-ratio", type=float, default=float(CFG.normal_ratio))
-    parser.add_argument("--baseline-window-ratio", type=float, default=float(CFG.baseline_window_ratio))
-    parser.add_argument("--rolling-window", type=int, default=int(CFG.rolling_window))
-    parser.add_argument("--anomaly-quantile", type=float, default=float(CFG.anomaly_quantile))
-    parser.add_argument("--dpi", type=int, default=int(CFG.dpi))
-    args = parser.parse_args()
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--dataset", type=str, default="air-quality", choices=list(DATASETS.keys()))
+    p.add_argument("--target", type=str, default=None)
+    p.add_argument("--use-fdr", action="store_true")
+    p.add_argument("--max-lag", type=int, default=7)
+    p.add_argument("--baseline-frac", type=float, default=0.5)
+    p.add_argument("--monitor-frac", type=float, default=0.7)
+    p.add_argument("--rolling-window", type=int, default=60)
+    p.add_argument("--ridge-alpha", type=float, default=1.0)
+    p.add_argument("--top-k", type=int, default=10)
+    args = p.parse_args()
 
-    df = ensure_numeric_timeseries(load_processed_or_synthetic())
-    df_num = df.drop(columns=[CFG.date_col], errors="ignore")
+    dataset = args.dataset
+    ensure_dirs(dataset)
 
-    # Load parents: prefer PCMCI uncorrected for monitoring sensitivity
-    pcmci_dir = CAUSAL_ARTIFACTS_DIR / "pcmci"
-    parents_unc_path = pcmci_dir / "pcmci_parents_uncorrected.json"
-    parents_unc = json.loads(parents_unc_path.read_text()) if parents_unc_path.exists() else []
-    parents_unc = [(a, int(b)) for a, b in parents_unc]
+    in_csv = processed_dir(dataset) / f"{dataset}__pcmci_ready.csv"
+    if not in_csv.exists():
+        raise FileNotFoundError(f"Missing preprocessed file: {in_csv}. Run preprocess first.")
 
-    ar_lags = list(CFG.ar_lags)
-    parents = parents_unc
+    df = pd.read_csv(in_csv)
+    date_col = DATASETS.get(dataset, {}).get("date_col", CFG.date_col)
+    df = ensure_numeric_timeseries(df, date_col=date_col)
 
-    ds = make_lagged_dataset(df_num, args.target, ar_lags=ar_lags, parents=parents)
+    target = args.target or DATASETS.get(dataset, {}).get("target", CFG.target)
+    if target not in df.columns:
+        raise KeyError(f"Target '{target}' not in columns. Pick one with --target.")
 
-    normal_end = int(len(ds) * float(args.normal_ratio))
-    baseline_end = int(normal_end * float(args.baseline_window_ratio))
-    monitor_start = normal_end
+    pcmci_dir = artifacts_dir(dataset) / "pcmci"
+    parents_path = pcmci_dir / ("pcmci_parents_fdr.json" if args.use_fdr else "pcmci_parents_uncorrected.json")
+    if not parents_path.exists():
+        raise FileNotFoundError(f"Missing parents file: {parents_path}. Run PCMCI first.")
+
+    # -----------------------------
+    # Build dataset for anomaly detection
+    # -----------------------------
+    reduced = select_features_from_pcmci_parents(df, parents_path=parents_path, target=target, max_lag=args.max_lag)
+
+    extra = [c for c in reduced.columns if c != target]
+    ds = make_lagged_dataset(df, target=target, max_lag=args.max_lag, extra_cols=extra)
+
+    n = len(ds)
+    # rolling window ne doit pas dépasser la taille exploitable
+    args.rolling_window = min(args.rolling_window, max(10, n // 2))
+    if n < 10:
+        raise ValueError(f"Lagged dataset too small (n={n}). Lower --max-lag or check dataset.")
+
+    baseline_end = int(args.baseline_frac * n)
+    monitor_start = int(args.monitor_frac * n)
+
+    # guardrails
+    baseline_end = max(5, min(baseline_end, n - 1))
+    monitor_start = max(2, min(monitor_start, n - 1))
+    if monitor_start <= baseline_end:
+        monitor_start = min(n - 1, baseline_end + 1)
+
+    # -----------------------------
+    # Output dirs
+    # -----------------------------
+    out_dir = artifacts_dir(dataset) / "anomaly_detection"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fdir = figures_dir(dataset)
+    fdir.mkdir(parents=True, exist_ok=True)
+
+    # -----------------------------
+    # Run anomaly scoring
+    # -----------------------------
+    # ds contient une colonne cible "true" (supervisée)
+    anom_target = "true"
+
+    # rolling_window trop grand => on le borne
+    rolling_window = min(args.rolling_window, max(10, n // 2))
 
     score_df, base_coef, rolling_coef_df = compute_anomaly_scores(
         ds=ds,
-        target=args.target,
+        target=anom_target,
         monitor_start=monitor_start,
         baseline_end=baseline_end,
-        rolling_window=int(args.rolling_window),
-        alpha=1.0,
+        rolling_window=rolling_window,
+        alpha=args.ridge_alpha,
     )
 
-    q = float(args.anomaly_quantile)
-    thr = float(score_df["score"].quantile(q))
-    flagged = score_df[score_df["score"] >= thr].copy()
 
-    explanations = explain_top_anomalies(score_df, base_coef, rolling_coef_df, top_k=5, top_features=6)
+    print("[anomaly] clean_rows_kept:", score_df.attrs.get("clean_rows_kept"))
+    print("[anomaly] dropped_rows_sanitization:", score_df.attrs.get("sanitization_dropped_rows"))
+    print("[anomaly] skipped_predictions:", score_df.attrs.get("monitoring_skipped_predictions"))
 
-    out_dir = CAUSAL_ARTIFACTS_DIR / "anomaly_detection"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # -----------------------------
+    # Metrics (ignore NaNs)
+    # -----------------------------
+    y_true = score_df["true"].to_numpy(dtype="float64")
+    y_pred = score_df["pred"].to_numpy(dtype="float64")
+    ok = np.isfinite(y_true) & np.isfinite(y_pred)
+    if ok.sum() == 0:
+        m = {"nmae": float("nan"), "nstd": float("nan"), "n_points": 0}
+    else:
+        m_raw = compute_nmae_nstd(y_true[ok], y_pred[ok])
+        # keep backward compatibility (dict-like or tuple-like)
+        if isinstance(m_raw, dict):
+            m = {**m_raw, "n_points": int(ok.sum())}
+        else:
+            # assume (nmae, nstd)
+            m = {"nmae": float(m_raw[0]), "nstd": float(m_raw[1]), "n_points": int(ok.sum())}
 
-    score_df.to_csv(out_dir / "anomaly_scores.csv", index=False)
-    rolling_coef_df.to_csv(out_dir / "rolling_coefficients.csv", index=False)
-    base_coef.to_frame("baseline_coef").to_csv(out_dir / "baseline_coefficients.csv")
+    # -----------------------------
+    # Save artifacts
+    # -----------------------------
+    out_scores = out_dir / "anomaly_scores.csv"
+    out_baseline = out_dir / "baseline_coefficients.csv"
+    out_rolling = out_dir / "rolling_coefficients.csv"
+    out_top = out_dir / "top_anomalies_explanations.json"
 
-    (out_dir / "monitoring_parents.json").write_text(json.dumps(parents, indent=2))
-    (out_dir / "top_anomalies_explanations.json").write_text(json.dumps(explanations, indent=2))
+    score_df.to_csv(out_scores, index=False)
+    base_coef.to_csv(out_baseline)
+    rolling_coef_df.to_csv(out_rolling, index=False)
 
-    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+    explanations = explain_top_anomalies(score_df, base_coef, rolling_coef_df, top_k=args.top_k)
+    out_top.write_text(json.dumps({"metrics": m, "top_anomalies": explanations}, indent=2), encoding="utf-8")
 
-    plt.figure(figsize=(14, 5))
-    plt.plot(score_df["t"].values, score_df["score"].values, label="anomaly score", linewidth=1.2)
-    plt.axhline(thr, linestyle="--", label=f"{int(q*100)}th percentile threshold")
-    plt.scatter(flagged["t"].values, flagged["score"].values, s=20, label="flagged anomalies")
-    plt.title("Causal anomaly score over time")
-    plt.xlabel("time index (in lagged table)")
+    # -----------------------------
+    # Figures
+    # -----------------------------
+    import matplotlib.pyplot as plt
+
+    fig1 = fdir / "anomaly_score_over_time.png"
+    plt.figure()
+    xcol = "orig_t" if "orig_t" in score_df.columns else "t"
+    plt.plot(score_df[xcol], score_df["score"])
+    plt.title(f"{dataset} — anomaly score ({target})")
+    plt.xlabel(xcol)
     plt.ylabel("score")
-    plt.legend()
     plt.tight_layout()
-    plt.savefig(FIGURES_DIR / "anomaly_score_over_time.png", dpi=int(args.dpi))
+    plt.savefig(fig1, dpi=150)
     plt.close()
 
-    coef_cols = [c for c in rolling_coef_df.columns if c not in ["t"]]
-    top_cols = coef_cols[:6] if len(coef_cols) > 6 else coef_cols
+    fig2 = fdir / "rolling_coefficients.png"
+    plt.figure()
+    sub = rolling_coef_df.copy()
+    if "t" in sub.columns:
+        sub = sub.set_index("t")
 
-    plt.figure(figsize=(14, 5))
-    for c in top_cols:
-        plt.plot(rolling_coef_df["t"].values, rolling_coef_df[c].values, label=c, linewidth=1.2)
-    plt.title("Rolling coefficient trajectories (standardized predictors)")
-    plt.xlabel("time index (in lagged table)")
-    plt.ylabel("coefficient")
-    plt.legend()
+    # keep only numeric coefficient columns (exclude orig_t if present)
+    num_cols = [c for c in sub.columns if c != "orig_t" and pd.api.types.is_numeric_dtype(sub[c])]
+    for col in num_cols[:8]:
+        plt.plot(sub.index, sub[col], label=col)
+
+    plt.title(f"{dataset} — rolling coefficients (first features)")
+    plt.xlabel("t")
     plt.tight_layout()
-    plt.savefig(FIGURES_DIR / "rolling_coefficients.png", dpi=int(args.dpi))
+    plt.savefig(fig2, dpi=150)
     plt.close()
 
     print("Saved anomaly detection artifacts:")
-    print(" -", out_dir / "anomaly_scores.csv")
-    print(" -", out_dir / "baseline_coefficients.csv")
-    print(" -", out_dir / "rolling_coefficients.csv")
-    print(" -", out_dir / "top_anomalies_explanations.json")
-    print(" -", FIGURES_DIR / "anomaly_score_over_time.png")
-    print(" -", FIGURES_DIR / "rolling_coefficients.png")
+    print(f" - {out_scores}")
+    print(f" - {out_top}")
+    print(f" - {fig1}")
+    print(f" - {fig2}")
+    print(f"Forecast-quality metrics (monitoring window): {m}")
 
 
 if __name__ == "__main__":

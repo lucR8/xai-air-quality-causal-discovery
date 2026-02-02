@@ -1,145 +1,218 @@
+# src/cli/run_forecast.py
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
-import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
+import matplotlib.pyplot as plt
 
-from src.config import CFG
-from src.io import load_processed_or_synthetic, ensure_numeric_timeseries
-from src.paths import CAUSAL_ARTIFACTS_DIR, FIGURES_DIR
+from src.config import CFG, DATASETS
 from src.forecasting import (
-    build_policy_dataset_aligned,
+    make_lagged_dataset,
+    select_features_from_pcmci_parents,
     walk_forward_predict,
-    evaluate_forecast,
-    make_models,
 )
-from src.metrics import compute_all_metrics
+from src.io import ensure_numeric_timeseries
+from src.metrics import compute_all_metrics  # <-- use NMAE/NSTD too
+from src.paths import artifacts_dir, figures_dir, processed_dir, ensure_dirs
+from src.tau import estimate_tau_max_fft
 
 
-def plot_time_series(outputs: dict, target: str, outpath: Path, title: str, dpi: int):
-    plt.figure(figsize=(14, 5))
-    ref = next(iter(outputs.values()))
-    plt.plot(ref["y_true"].values, label="y_true", linewidth=2)
+# ======================
+# Plot helpers
+# ======================
 
-    for name, df_out in outputs.items():
-        plt.plot(df_out["y_pred"].values, label=f"{name} pred", linewidth=1.2)
+def _plot_timeseries(df: pd.DataFrame, pred_col: str, title: str, out_path: Path) -> None:
+    plt.figure(figsize=(9, 4))
+
+    # raw
+    plt.plot(df["t"], df["true"], alpha=0.35, label="true (raw)")
+    plt.plot(df["t"], df[pred_col], alpha=0.35, label="pred (raw)")
+
+    # smooth (visual only)
+    true_s = df["true"].rolling(7, center=True).mean()
+    pred_s = df[pred_col].rolling(7, center=True).mean()
+
+    plt.plot(df["t"], true_s, linewidth=2.0, label="true (smooth)")
+    plt.plot(df["t"], pred_s, linewidth=2.0, label="pred (smooth)")
 
     plt.title(title)
-    plt.xlabel("test time index")
-    plt.ylabel(target)
+    plt.xlabel("t")
     plt.legend()
     plt.tight_layout()
-    plt.savefig(outpath, dpi=dpi)
+    plt.savefig(out_path, dpi=160)
     plt.close()
 
 
-def scatter_true_vs_pred(y_true, y_pred, outpath: Path, title: str, dpi: int):
-    metrics = compute_all_metrics(y_true, y_pred)
-    plt.figure(figsize=(6, 6), dpi=dpi)
-    plt.scatter(y_true, y_pred, alpha=0.5, s=10)
-    vmin = min(float(min(y_true)), float(min(y_pred)))
-    vmax = max(float(max(y_true)), float(max(y_pred)))
-    plt.plot([vmin, vmax], [vmin, vmax], "k-")
-    plt.title(f"{title}\nNMAE={metrics['NMAE']:.2f}  NSTD={metrics['NSTD']:.2f}")
-    plt.xlabel("True test data")
-    plt.ylabel("Predicted test data")
+def _scatter(df: pd.DataFrame, pred_col: str, title: str, metrics: dict, out_path: Path) -> None:
+    plt.figure(figsize=(4.8, 4.8))
+
+    x = df["true"].values
+    y = df[pred_col].values
+
+    plt.scatter(x, y, alpha=0.45, s=28)
+
+    lo = float(min(x.min(), y.min()))
+    hi = float(max(x.max(), y.max()))
+    plt.plot([lo, hi], [lo, hi], "k--", alpha=0.7)
+
+    plt.xlabel("true")
+    plt.ylabel("pred")
+
+    # Show both absolute + normalized metrics
+    mae = metrics.get("MAE", float("nan"))
+    rmse = metrics.get("RMSE", float("nan"))
+    nmae = metrics.get("NMAE", float("nan"))
+    nstd = metrics.get("NSTD", float("nan"))
+
+    plt.title(
+        f"{title}\n"
+        f"MAE={mae:.3f}  RMSE={rmse:.3f}\n"
+        f"NMAE={nmae:.3f}  NSTD={nstd:.3f}  (n={len(x)})"
+    )
+
     plt.tight_layout()
-    plt.savefig(outpath, dpi=dpi)
+    plt.savefig(out_path, dpi=160)
     plt.close()
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Run causal-restricted forecasting experiments.")
-    parser.add_argument("--target", type=str, default=CFG.target)
-    parser.add_argument("--train-ratio", type=float, default=float(CFG.train_ratio))
-    parser.add_argument("--refit-each-step", action="store_true", default=bool(CFG.refit_each_step))
-    parser.add_argument("--no-refit-each-step", dest="refit_each_step", action="store_false")
-    parser.add_argument("--dpi", type=int, default=int(CFG.dpi))
-    args = parser.parse_args()
+# ======================
+# Main
+# ======================
 
-    df = ensure_numeric_timeseries(load_processed_or_synthetic())
-    df_num = df.drop(columns=[CFG.date_col], errors="ignore")
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--dataset", type=str, default="air-quality", choices=list(DATASETS.keys()))
+    p.add_argument("--target", type=str, default=None)
+    p.add_argument("--use-fdr", action="store_true")
 
-    # Load parents from PCMCI artifacts if exists, else empty
-    pcmci_dir = CAUSAL_ARTIFACTS_DIR / "pcmci"
-    parents_unc_path = pcmci_dir / "pcmci_parents_uncorrected.json"
-    parents_fdr_path = pcmci_dir / "pcmci_parents_fdr.json"
+    p.add_argument("--max-lag", type=str, default="auto")
+    p.add_argument("--fft-fallback", type=int, default=7)
+    p.add_argument("--fft-max-tau", type=int, default=14)
 
-    parents_unc = json.loads(parents_unc_path.read_text()) if parents_unc_path.exists() else []
-    parents_fdr = json.loads(parents_fdr_path.read_text()) if parents_fdr_path.exists() else []
-    parents_unc = [(a, int(b)) for a, b in parents_unc]
-    parents_fdr = [(a, int(b)) for a, b in parents_fdr]
+    p.add_argument("--test-frac", type=float, default=CFG.test_frac)
+    p.add_argument("--ridge-alpha", type=float, default=1.0)
+    args = p.parse_args()
 
-    policies = {
-        "AR-only": [],
-        "AR + PCMCI (uncorrected)": parents_unc,
-        "AR + PCMCI (FDR)": parents_fdr,
-    }
+    dataset = args.dataset
+    ensure_dirs(dataset)
 
-    make_ds = build_policy_dataset_aligned(
-        df=df_num,
-        target=args.target,
-        ar_lags=list(CFG.ar_lags),
-        parents_list=list(policies.values()),
-        train_ratio=float(args.train_ratio),
+    # Resolve target
+    target = args.target or DATASETS.get(dataset, {}).get("target", CFG.target)
+
+    # ----------------------
+    # Load data (target-specific preprocessed file)
+    # ----------------------
+    in_csv = processed_dir(dataset) / f"{dataset}__pcmci_ready__{target}.csv"
+    if not in_csv.exists():
+        # Backward-compat fallback (old filename)
+        fallback = processed_dir(dataset) / f"{dataset}__pcmci_ready.csv"
+        if fallback.exists():
+            in_csv = fallback
+        else:
+            raise FileNotFoundError(
+                f"Missing preprocessed file.\nTried:\n- {processed_dir(dataset) / f'{dataset}__pcmci_ready__{target}.csv'}\n"
+                f"- {fallback}\n"
+                f"Tip: run preprocess:\n"
+                f"  python -m src.cli.run_preprocess --dataset {dataset} --target {target}\n"
+            )
+
+    df = pd.read_csv(in_csv)
+    date_col = DATASETS.get(dataset, {}).get("date_col", CFG.date_col)
+    df = ensure_numeric_timeseries(df, date_col=date_col)
+
+    if target not in df.columns:
+        raise KeyError(f"Target '{target}' not in columns. Available: {list(df.columns)}")
+
+    # ----------------------
+    # Max lag
+    # ----------------------
+    max_lag = (
+        estimate_tau_max_fft(df, fallback=args.fft_fallback, max_tau=args.fft_max_tau, verbose=True)
+        if args.max_lag.lower() == "auto"
+        else int(args.max_lag)
     )
 
-    models = make_models()
+    # ----------------------
+    # PCMCI parents
+    # ----------------------
+    pcmci_dir = artifacts_dir(dataset) / "pcmci"
+    parents_path = pcmci_dir / (
+        "pcmci_parents_fdr.json" if args.use_fdr else "pcmci_parents_uncorrected.json"
+    )
 
-    results_rows = []
-    outputs_ts = {}
+    # ----------------------
+    # Build datasets
+    # ----------------------
+    ds_ar = make_lagged_dataset(df, target=target, max_lag=max_lag, extra_cols=None)
 
-    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
-    out_dir = CAUSAL_ARTIFACTS_DIR / "forecast"
+    reduced = select_features_from_pcmci_parents(
+        df, parents_path=parents_path, target=target, max_lag=max_lag
+    )
+    extra_cols = [c for c in reduced.columns if c != target]
+
+    ds_pcmci = make_lagged_dataset(df, target=target, max_lag=max_lag, extra_cols=extra_cols)
+
+    experiments = [
+        ("AR-only", ds_ar),
+        (f"AR_+_PCMCI_({'FDR' if args.use_fdr else 'uncorrected'})", ds_pcmci),
+    ]
+
+    # ----------------------
+    # Output dirs
+    # ----------------------
+    out_dir = artifacts_dir(dataset) / "forecast"
+    fdir = figures_dir(dataset)
     out_dir.mkdir(parents=True, exist_ok=True)
+    fdir.mkdir(parents=True, exist_ok=True)
 
-    for policy_name, parents in policies.items():
-        ds, split = make_ds(parents)
-        for model_name, model in models.items():
-            out_df = walk_forward_predict(ds, args.target, split, model, refit_each_step=bool(args.refit_each_step))
-            metrics = evaluate_forecast(out_df)
+    all_rows: list[dict] = []
 
-            results_rows.append(
-                {
-                    "experiment": policy_name,
-                    "model": model_name,
-                    **metrics,
-                    "#features": int(ds.shape[1] - 1),
-                    "n_test_points": int(len(out_df)),
-                }
+    # ----------------------
+    # Run experiments
+    # ----------------------
+    for exp_name, ds in experiments:
+        res = walk_forward_predict(
+            ds,
+            target="true",
+            test_frac=args.test_frac,
+            ridge_alpha=args.ridge_alpha,
+        )
+
+        out_df = res.pred_df
+        pred_cols = [c for c in out_df.columns if c.startswith("pred__")]
+        if not pred_cols:
+            raise RuntimeError(f"No prediction columns found for experiment '{exp_name}'.")
+
+        n = len(out_df)
+        test_n = max(1, int(args.test_frac * n))
+        test_df = out_df.iloc[-test_n:].copy()
+
+        for pred_col in pred_cols:
+            model_name = pred_col.replace("pred__", "")
+
+            metrics = compute_all_metrics(
+                test_df["true"].values.astype(float),
+                test_df[pred_col].values.astype(float),
             )
 
-            out_df.to_csv(out_dir / f"outputs__{policy_name.replace(' ', '_')}__{model_name}.csv", index=False)
+            fig_sc = fdir / f"scatter__{dataset}__{target}__{exp_name}__{model_name}.png"
+            _scatter(test_df, pred_col, f"{dataset} — {target} — {exp_name} — {model_name}", metrics, fig_sc)
 
-            if model_name == "LinearRegression":
-                outputs_ts[policy_name] = out_df
-
-            scatter_true_vs_pred(
-                out_df["y_true"].values,
-                out_df["y_pred"].values,
-                FIGURES_DIR / f"scatter__{policy_name.replace(' ', '_')}__{model_name}.png",
-                title=f"{policy_name} ({model_name})",
-                dpi=int(args.dpi),
+            all_rows.append(
+                dict(dataset=dataset, target=target, experiment=exp_name, model=model_name, **metrics)
             )
 
-    summary = pd.DataFrame(results_rows).sort_values(["model", "experiment"])
-    summary.to_csv(out_dir / "forecast_metrics.csv", index=False)
+        fig_ts = fdir / f"forecast_timeseries__{dataset}__{target}__{exp_name}.png"
+        _plot_timeseries(out_df, pred_cols[0], f"{dataset} — {target} — {exp_name}", fig_ts)
 
-    plot_time_series(
-        outputs_ts,
-        target=args.target,
-        outpath=FIGURES_DIR / "forecast_timeseries.png",
-        title=f"{args.target} — 1-step ahead walk-forward forecast",
-        dpi=int(args.dpi),
-    )
+    pd.DataFrame(all_rows).to_csv(out_dir / f"forecast_metrics__{dataset}__{target}.csv", index=False)
 
-    print("Saved forecasting artifacts:")
-    print(" -", out_dir / "forecast_metrics.csv")
-    print(" -", FIGURES_DIR / "forecast_timeseries.png")
-    print(" -", FIGURES_DIR / "scatter__*.png")
+    print("Saved forecasting artifacts.")
+    print(f"[forecast] dataset={dataset} target={target} max_lag={max_lag} use_fdr={args.use_fdr}")
+    print(f"[forecast] metrics -> {out_dir / f'forecast_metrics__{dataset}__{target}.csv'}")
 
 
 if __name__ == "__main__":

@@ -3,6 +3,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from typing import Any
+
 from tigramite import data_processing as pp
 from tigramite.pcmci import PCMCI
 from tigramite.independence_tests.parcorr import ParCorr
@@ -18,21 +20,70 @@ def to_tigramite_dataframe(df_numeric: pd.DataFrame) -> tuple[pp.DataFrame, list
     return tig_df, var_names
 
 
+def _clean_for_pcmci(
+    df: pd.DataFrame,
+    *,
+    max_vars: int | None = 40,        # IMPORTANT pour Greek-finance (T petit)
+    nan_col_thresh: float = 0.25,     # drop col si >25% NaN
+    near_const_eps: float = 1e-8,
+) -> pd.DataFrame:
+    out = df.copy()
+
+    # keep numeric only + float
+    out = out.select_dtypes(include="number").astype(float)
+
+    # replace inf -> nan
+    out = out.replace([np.inf, -np.inf], np.nan)
+
+    # drop columns with too many NaNs
+    na_frac = out.isna().mean(axis=0)
+    out = out.loc[:, na_frac <= nan_col_thresh]
+
+    # fill remaining NaNs (safe)
+    out = out.ffill().bfill().fillna(0.0)
+
+    # drop near-constant columns
+    std = out.std(axis=0, ddof=0)
+    out = out.loc[:, std > near_const_eps]
+
+    # standardize (z-score) to improve conditioning
+    mu = out.mean(axis=0)
+    sigma = out.std(axis=0, ddof=0).replace(0.0, np.nan)
+    out = (out - mu) / sigma
+    out = out.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+
+    # (optionnel) limiter le nb de variables si T petit
+    if max_vars is not None and out.shape[1] > max_vars:
+        # garder les colonnes qui varient le plus
+        var = out.var(axis=0, ddof=0).sort_values(ascending=False)
+        out = out[var.index[:max_vars]]
+
+    return out
+
+
 def run_pcmci_parcorr(
-    df_numeric: pd.DataFrame,
+    df: pd.DataFrame,
     tau_min: int,
     tau_max: int,
     pc_alpha: float,
-) -> tuple[dict, PCMCI]:
+):
     """
-    Run PCMCI with ParCorr analytic test.
-    Returns results dict + pcmci instance.
+    Returns: (pcmci, results, var_names)
     """
-    tig_df, _ = to_tigramite_dataframe(df_numeric)
-    parcorr = ParCorr(significance="analytic")
-    pcmci = PCMCI(dataframe=tig_df, cond_ind_test=parcorr, verbosity=1)
+    dfc = _clean_for_pcmci(df)
+
+    data = pp.DataFrame(dfc.values, var_names=list(dfc.columns))
+
+    pcmci = PCMCI(
+        dataframe=data,
+        cond_ind_test=ParCorr(significance="analytic"),
+        verbosity=1,
+    )
+
     results = pcmci.run_pcmci(tau_min=tau_min, tau_max=tau_max, pc_alpha=pc_alpha)
-    return results, pcmci
+
+    return pcmci, results, list(dfc.columns)
+
 
 
 def get_graph_uncorrected(p_matrix: np.ndarray, pcmci: PCMCI, alpha_level: float, tau_min: int, tau_max: int):
